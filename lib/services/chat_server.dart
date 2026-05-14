@@ -1,5 +1,6 @@
 import 'dart:async';
 import 'dart:io';
+import 'dart:typed_data';
 
 import '../models/chat_message.dart';
 
@@ -9,11 +10,20 @@ class _Peer {
   _Peer(this.socket, this.username);
 }
 
+class _StoredImage {
+  final Uint8List bytes;
+  final String mime;
+  final String filename;
+  _StoredImage({required this.bytes, required this.mime, required this.filename});
+}
+
 class ChatServer {
   static const int defaultPort = 8888;
+  static const int _maxImageBytes = 30 * 1024 * 1024; // 30MB
 
   HttpServer? _server;
   final List<_Peer> _peers = [];
+  final Map<String, _StoredImage> _images = {};
   final _events = StreamController<ChatMessage>.broadcast();
 
   Stream<ChatMessage> get events => _events.stream;
@@ -33,6 +43,7 @@ class ChatServer {
   Future<void> stop() async {
     await _server?.close(force: true);
     _server = null;
+    _images.clear();
     for (final p in _peers) {
       if (p.socket is _HostLocalSocket) continue;
       await p.socket.close();
@@ -46,7 +57,35 @@ class ChatServer {
     _broadcastRaw(msg.encode());
   }
 
+  /// 호스트가 직접 이미지를 보낼 때 (HTTP 거치지 않고 메모리에 바로 저장)
+  String storeImage(Uint8List bytes, String mime, String filename) {
+    final id = _generateId();
+    _images[id] = _StoredImage(bytes: bytes, mime: mime, filename: filename);
+    return id;
+  }
+
+  void broadcastImageMessage(ChatMessage msg) {
+    _events.add(msg);
+    _broadcastRaw(msg.encode());
+  }
+
   void _handleRequest(HttpRequest req) async {
+    final path = req.uri.path;
+
+    // 이미지 업로드: POST /upload
+    if (req.method == 'POST' && path == '/upload') {
+      await _handleUpload(req);
+      return;
+    }
+
+    // 이미지 다운로드: GET /image/:id
+    if (req.method == 'GET' && path.startsWith('/image/')) {
+      final id = path.substring('/image/'.length);
+      _handleImageDownload(req, id);
+      return;
+    }
+
+    // WebSocket 업그레이드
     if (WebSocketTransformer.isUpgradeRequest(req)) {
       try {
         final ws = await WebSocketTransformer.upgrade(req);
@@ -54,7 +93,67 @@ class ChatServer {
       } catch (_) {}
       return;
     }
+
     req.response.statusCode = HttpStatus.notFound;
+    await req.response.close();
+  }
+
+  Future<void> _handleUpload(HttpRequest req) async {
+    final contentLength = req.contentLength;
+    if (contentLength > _maxImageBytes) {
+      req.response.statusCode = HttpStatus.requestEntityTooLarge;
+      await req.response.close();
+      return;
+    }
+
+    try {
+      final mime = req.headers.contentType?.mimeType ?? 'application/octet-stream';
+      final filenameHeader = req.headers.value('x-filename') ?? 'image';
+      final filename = Uri.decodeComponent(filenameHeader);
+
+      final builder = BytesBuilder(copy: false);
+      int total = 0;
+      await for (final chunk in req) {
+        total += chunk.length;
+        if (total > _maxImageBytes) {
+          req.response.statusCode = HttpStatus.requestEntityTooLarge;
+          await req.response.close();
+          return;
+        }
+        builder.add(chunk);
+      }
+
+      final bytes = builder.takeBytes();
+      final id = _generateId();
+      _images[id] = _StoredImage(bytes: bytes, mime: mime, filename: filename);
+
+      req.response.statusCode = HttpStatus.ok;
+      req.response.headers.contentType = ContentType.json;
+      req.response.write('{"id":"$id","size":${bytes.length}}');
+      await req.response.close();
+    } catch (_) {
+      try {
+        req.response.statusCode = HttpStatus.internalServerError;
+        await req.response.close();
+      } catch (_) {}
+    }
+  }
+
+  void _handleImageDownload(HttpRequest req, String id) async {
+    final img = _images[id];
+    if (img == null) {
+      req.response.statusCode = HttpStatus.notFound;
+      await req.response.close();
+      return;
+    }
+    req.response.statusCode = HttpStatus.ok;
+    req.response.headers.contentType = ContentType.parse(img.mime);
+    req.response.headers.contentLength = img.bytes.length;
+    req.response.headers.set(
+      'Content-Disposition',
+      "attachment; filename*=UTF-8''${Uri.encodeComponent(img.filename)}",
+    );
+    req.response.add(img.bytes);
     await req.response.close();
   }
 
@@ -88,6 +187,23 @@ class ChatServer {
         from: peer.username,
         text: msg.text,
         timestamp: DateTime.now(),
+      );
+      _events.add(relay);
+      _broadcastRaw(relay.encode());
+      return;
+    }
+
+    if (msg.kind == MessageKind.image && msg.imageId != null) {
+      // 게스트가 업로드 완료 후 보낸 이미지 메시지 → 발신자 이름만 정정해서 브로드캐스트
+      final relay = ChatMessage.image(
+        from: peer.username,
+        imageId: msg.imageId!,
+        filename: msg.filename ?? 'image',
+        mime: msg.mime ?? 'image/jpeg',
+        size: msg.size ?? 0,
+        thumbnail: msg.thumbnail ?? '',
+        width: msg.width,
+        height: msg.height,
       );
       _events.add(relay);
       _broadcastRaw(relay.encode());
@@ -125,6 +241,12 @@ class ChatServer {
         p.socket.add(data);
       } catch (_) {}
     }
+  }
+
+  String _generateId() {
+    final now = DateTime.now().microsecondsSinceEpoch;
+    final rand = (now ^ identityHashCode(this)).toRadixString(36);
+    return '${now.toRadixString(36)}-$rand';
   }
 }
 

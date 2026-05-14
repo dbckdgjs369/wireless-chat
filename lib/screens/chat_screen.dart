@@ -1,11 +1,15 @@
 import 'dart:async';
+import 'dart:convert';
 
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
+import 'package:image_picker/image_picker.dart';
 
 import '../models/chat_message.dart';
 import '../services/chat_client.dart';
 import '../services/chat_server.dart';
+import '../services/image_helper.dart';
+import 'image_viewer_screen.dart';
 
 class ChatScreen extends StatefulWidget {
   final ChatServer? server;
@@ -43,10 +47,12 @@ class ChatScreen extends StatefulWidget {
 class _ChatScreenState extends State<ChatScreen> {
   final _textController = TextEditingController();
   final _scrollController = ScrollController();
+  final _imagePicker = ImagePicker();
   final List<ChatMessage> _messages = [];
   List<String> _users = [];
   StreamSubscription? _sub;
   StreamSubscription? _connSub;
+  bool _sendingImage = false;
 
   @override
   void initState() {
@@ -96,6 +102,89 @@ class _ChatScreenState extends State<ChatScreen> {
       widget.client!.send(text);
     }
     _textController.clear();
+  }
+
+  Future<void> _pickAndSendImage() async {
+    if (_sendingImage) return;
+    final messenger = ScaffoldMessenger.of(context);
+    XFile? file;
+    try {
+      file = await _imagePicker.pickImage(
+        source: ImageSource.gallery,
+        imageQuality: 90,
+        maxWidth: 4096,
+        maxHeight: 4096,
+      );
+    } catch (e) {
+      messenger.showSnackBar(SnackBar(content: Text('이미지 선택 실패: $e')));
+      return;
+    }
+    if (file == null) return;
+
+    setState(() => _sendingImage = true);
+    try {
+      final bytes = await file.readAsBytes();
+      final mime = _guessMime(file.name, file.mimeType);
+
+      final thumb = await ImageHelper.makeThumbnail(bytes);
+      final thumbDataUri = 'data:image/jpeg;base64,${base64Encode(thumb.bytes)}';
+
+      if (widget.isHost) {
+        final id = widget.server!.storeImage(bytes, mime, file.name);
+        final msg = ChatMessage.image(
+          from: widget.username,
+          imageId: id,
+          filename: file.name,
+          mime: mime,
+          size: bytes.length,
+          thumbnail: thumbDataUri,
+          width: thumb.width,
+          height: thumb.height,
+        );
+        widget.server!.broadcastImageMessage(msg);
+      } else {
+        await widget.client!.sendImage(
+          originalBytes: bytes,
+          mime: mime,
+          filename: file.name,
+          thumbnailDataUri: thumbDataUri,
+          width: thumb.width,
+          height: thumb.height,
+        );
+      }
+    } catch (e) {
+      if (mounted) {
+        messenger.showSnackBar(SnackBar(content: Text('이미지 전송 실패: $e')));
+      }
+    } finally {
+      if (mounted) setState(() => _sendingImage = false);
+    }
+  }
+
+  String _guessMime(String filename, String? hint) {
+    if (hint != null && hint.isNotEmpty) return hint;
+    final lower = filename.toLowerCase();
+    if (lower.endsWith('.png')) return 'image/png';
+    if (lower.endsWith('.gif')) return 'image/gif';
+    if (lower.endsWith('.webp')) return 'image/webp';
+    if (lower.endsWith('.heic')) return 'image/heic';
+    return 'image/jpeg';
+  }
+
+  void _openImage(ChatMessage msg) {
+    if (msg.imageId == null) return;
+    Navigator.push(
+      context,
+      MaterialPageRoute(
+        builder: (_) => ImageViewerScreen(
+          hostIP: widget.hostIP,
+          port: ChatServer.defaultPort,
+          imageId: msg.imageId!,
+          filename: msg.filename ?? 'image',
+          size: msg.size,
+        ),
+      ),
+    );
   }
 
   void _showUsers() {
@@ -272,12 +361,20 @@ class _ChatScreenState extends State<ChatScreen> {
                   padding: const EdgeInsets.symmetric(
                       horizontal: 12, vertical: 8),
                   itemCount: _messages.length,
-                  itemBuilder: (context, i) =>
-                      _MessageItem(message: _messages[i], me: widget.username),
+                  itemBuilder: (context, i) => _MessageItem(
+                    message: _messages[i],
+                    me: widget.username,
+                    onTapImage: _openImage,
+                  ),
                 ),
               ),
             ),
-            _Composer(controller: _textController, onSend: _send),
+            _Composer(
+              controller: _textController,
+              onSend: _send,
+              onPickImage: _pickAndSendImage,
+              sending: _sendingImage,
+            ),
           ],
         ),
       ),
@@ -288,8 +385,13 @@ class _ChatScreenState extends State<ChatScreen> {
 class _MessageItem extends StatelessWidget {
   final ChatMessage message;
   final String me;
+  final void Function(ChatMessage) onTapImage;
 
-  const _MessageItem({required this.message, required this.me});
+  const _MessageItem({
+    required this.message,
+    required this.me,
+    required this.onTapImage,
+  });
 
   @override
   Widget build(BuildContext context) {
@@ -311,6 +413,8 @@ class _MessageItem extends StatelessWidget {
     }
 
     final mine = message.from == me;
+    final isImage = message.kind == MessageKind.image;
+
     return Padding(
       padding: const EdgeInsets.symmetric(vertical: 2),
       child: Row(
@@ -328,37 +432,41 @@ class _MessageItem extends StatelessWidget {
                     padding: const EdgeInsets.only(left: 8, bottom: 2),
                     child: Text(
                       message.from!,
-                      style:
-                          const TextStyle(fontSize: 11, color: Colors.black54),
+                      style: const TextStyle(
+                          fontSize: 11, color: Colors.black54),
                     ),
                   ),
-                Container(
-                  constraints: BoxConstraints(
-                    maxWidth: MediaQuery.of(context).size.width * 0.75,
-                  ),
-                  padding: const EdgeInsets.symmetric(
-                      horizontal: 14, vertical: 10),
-                  decoration: BoxDecoration(
-                    color: mine ? const Color(0xFF007AFF) : Colors.white,
-                    borderRadius: BorderRadius.circular(18),
-                    boxShadow: [
-                      BoxShadow(
-                        color: Colors.black.withValues(alpha: 0.04),
-                        blurRadius: 2,
-                        offset: const Offset(0, 1),
+                if (isImage)
+                  _ImageBubble(message: message, onTap: () => onTapImage(message))
+                else
+                  Container(
+                    constraints: BoxConstraints(
+                      maxWidth: MediaQuery.of(context).size.width * 0.75,
+                    ),
+                    padding: const EdgeInsets.symmetric(
+                        horizontal: 14, vertical: 10),
+                    decoration: BoxDecoration(
+                      color: mine ? const Color(0xFF007AFF) : Colors.white,
+                      borderRadius: BorderRadius.circular(18),
+                      boxShadow: [
+                        BoxShadow(
+                          color: Colors.black.withValues(alpha: 0.04),
+                          blurRadius: 2,
+                          offset: const Offset(0, 1),
+                        ),
+                      ],
+                    ),
+                    child: Text(
+                      message.text,
+                      style: TextStyle(
+                        color: mine ? Colors.white : Colors.black,
+                        fontSize: 15,
                       ),
-                    ],
-                  ),
-                  child: Text(
-                    message.text,
-                    style: TextStyle(
-                      color: mine ? Colors.white : Colors.black,
-                      fontSize: 15,
                     ),
                   ),
-                ),
                 Padding(
-                  padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 2),
+                  padding:
+                      const EdgeInsets.symmetric(horizontal: 8, vertical: 2),
                   child: Text(
                     _formatTime(message.timestamp),
                     style: const TextStyle(fontSize: 10, color: Colors.black38),
@@ -378,11 +486,91 @@ class _MessageItem extends StatelessWidget {
   }
 }
 
+class _ImageBubble extends StatelessWidget {
+  final ChatMessage message;
+  final VoidCallback onTap;
+
+  const _ImageBubble({required this.message, required this.onTap});
+
+  Uint8List? _decodeThumb() {
+    final t = message.thumbnail;
+    if (t == null || t.isEmpty) return null;
+    final commaIdx = t.indexOf(',');
+    final b64 = commaIdx >= 0 ? t.substring(commaIdx + 1) : t;
+    try {
+      return base64Decode(b64);
+    } catch (_) {
+      return null;
+    }
+  }
+
+  String _sizeText() {
+    final s = message.size;
+    if (s == null) return '';
+    return s >= 1024 * 1024
+        ? '${(s / 1024 / 1024).toStringAsFixed(1)} MB'
+        : '${(s / 1024).toStringAsFixed(0)} KB';
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final thumb = _decodeThumb();
+    final maxW = MediaQuery.of(context).size.width * 0.6;
+
+    return GestureDetector(
+      onTap: onTap,
+      child: ClipRRect(
+        borderRadius: BorderRadius.circular(14),
+        child: Stack(
+          children: [
+            ConstrainedBox(
+              constraints: BoxConstraints(
+                maxWidth: maxW,
+                maxHeight: maxW * 1.4,
+              ),
+              child: thumb != null
+                  ? Image.memory(thumb, fit: BoxFit.cover)
+                  : Container(
+                      width: maxW,
+                      height: maxW * 0.6,
+                      color: Colors.grey.shade300,
+                      child: const Icon(Icons.broken_image),
+                    ),
+            ),
+            Positioned(
+              right: 6,
+              bottom: 6,
+              child: Container(
+                padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 2),
+                decoration: BoxDecoration(
+                  color: Colors.black.withValues(alpha: 0.55),
+                  borderRadius: BorderRadius.circular(10),
+                ),
+                child: Text(
+                  _sizeText(),
+                  style: const TextStyle(color: Colors.white, fontSize: 11),
+                ),
+              ),
+            ),
+          ],
+        ),
+      ),
+    );
+  }
+}
+
 class _Composer extends StatelessWidget {
   final TextEditingController controller;
   final VoidCallback onSend;
+  final VoidCallback onPickImage;
+  final bool sending;
 
-  const _Composer({required this.controller, required this.onSend});
+  const _Composer({
+    required this.controller,
+    required this.onSend,
+    required this.onPickImage,
+    required this.sending,
+  });
 
   @override
   Widget build(BuildContext context) {
@@ -394,9 +582,20 @@ class _Composer extends StatelessWidget {
       child: SafeArea(
         top: false,
         child: Padding(
-          padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 8),
+          padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 8),
           child: Row(
             children: [
+              IconButton(
+                icon: sending
+                    ? const SizedBox(
+                        width: 20,
+                        height: 20,
+                        child: CircularProgressIndicator(strokeWidth: 2),
+                      )
+                    : const Icon(Icons.photo_library_outlined),
+                tooltip: '이미지 보내기',
+                onPressed: sending ? null : onPickImage,
+              ),
               Expanded(
                 child: TextField(
                   controller: controller,
